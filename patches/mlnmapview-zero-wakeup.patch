@@ -1,0 +1,207 @@
+diff --git a/platform/ios/src/MLNMapView.mm b/platform/ios/src/MLNMapView.mm
+index 6ec4299..a17b6ee 100644
+--- a/platform/ios/src/MLNMapView.mm
++++ b/platform/ios/src/MLNMapView.mm
+@@ -408,7 +408,7 @@ @interface MLNMapView () <UIGestureRecognizerDelegate,
+ @property (nonatomic) CGFloat quickZoomStart;
+ /// Dormant means there is no underlying GL view (typically in the background)
+ @property (nonatomic, getter=isDormant) BOOL dormant;
+-@property (nonatomic, readonly, getter=isDisplayLinkActive) BOOL displayLinkActive;
++@property (nonatomic) BOOL applicationSuspendedRendering;
+ @property (nonatomic, readonly, getter=isRotationAllowed) BOOL rotationAllowed;
+ @property (nonatomic) CGFloat rotationThresholdWhileZooming;
+ @property (nonatomic) CGFloat rotationBeforeThresholdMet;
+@@ -713,6 +713,7 @@ - (void)commonInitWithOptions:(MLNMapOptions *)mlnMapoptions {
+ 
+   BOOL background =
+       [UIApplication sharedApplication].applicationState == UIApplicationStateBackground;
++  _applicationSuspendedRendering = background;
+   if (!background) {
+     _mbglView->createView();
+   }
+@@ -1542,11 +1543,11 @@ - (void)processPendingBlocks {
+ }
+ 
+ - (BOOL)scheduleTransitionCompletion:(dispatch_block_t)block {
+-  // Only add a block if the display link (that calls processPendingBlocks) is
+-  // running, otherwise fall back to calling immediately.
+-  if (self.isDisplayLinkActive) {
++  // An idle link can deliver the completion after drawing; a stopped map cannot.
++  if ([self canRenderWithDisplayLink]) {
+     [self willChangeValueForKey:@"pendingCompletionBlocks"];
+     [self.pendingCompletionBlocks addObject:block];
++    _displayLink.paused = NO;
+     [self didChangeValueForKey:@"pendingCompletionBlocks"];
+     return YES;
+   }
+@@ -1590,20 +1591,12 @@ - (void)updateFromDisplayLink:(CADisplayLink *)displayLink {
+ 
+   MLNAssertIsMainThread();
+ 
+-  // Not "visible" - this isn't a full definition of visibility, but if
+-  // the map view doesn't have a window then it *cannot* be visible.
+-  if (!self.window) {
+-    return;
+-  }
+-
+   // Mismatched display link
+   if (displayLink && displayLink != _displayLink) {
+     return;
+   }
+ 
+-  // Check to ensure rendering doesn't occur in the background
+-  if (([UIApplication sharedApplication].applicationState == UIApplicationStateBackground) &&
+-      ![self supportsBackgroundRendering]) {
++  if (![self canRenderWithDisplayLink]) {
+     return;
+   }
+ 
+@@ -1612,6 +1605,10 @@ - (void)updateFromDisplayLink:(CADisplayLink *)displayLink {
+     // triggered by a call to setNeedsDisplay.
+     // See MLNMapViewOpenGLImpl::display() for more details
+     _mbglView->display();
++  } else {
++    // Check on the next tick, not after requesting display: Metal draws later,
++    // and renderSync or a completion may already have requested another frame.
++    _displayLink.paused = YES;
+   }
+ 
+   // TODO: Fix
+@@ -1640,6 +1637,9 @@ - (void)setNeedsRerender {
+   MLNAssertIsMainThread();
+ 
+   self.needsDisplayRefresh = YES;
++  if (_displayLink.isPaused && [self canRenderWithDisplayLink]) {
++    _displayLink.paused = NO;
++  }
+ }
+ 
+ - (void)willTerminate {
+@@ -1690,20 +1690,9 @@ - (BOOL)isVisible {
+ - (void)validateDisplayLink {
+   BOOL isVisible = self.superview && self.window;
+   if (isVisible && !_displayLink) {
+-    if (_mbglMap && self.mbglMap.getMapOptions().constrainMode() == mln::ConstrainMode::None) {
+-      self.mbglMap.setConstrainMode(mln::ConstrainMode::HeightOnly);
+-    }
+-
+-    _displayLink = [self.window.screen displayLinkWithTarget:self
+-                                                    selector:@selector(updateFromDisplayLink:)];
+-    [self updateDisplayLinkPreferredFramesPerSecond];
+-    [_displayLink addToRunLoop:[NSRunLoop currentRunLoop] forMode:NSRunLoopCommonModes];
+-    self.needsDisplayRefresh = YES;
+-    [self updateFromDisplayLink:_displayLink];
++    [self resumeRenderingIfNecessary];
+   } else if (!isVisible && _displayLink) {
+-    [_displayLink invalidate];
+-    _displayLink = nil;
+-    [self processPendingBlocks];
++    [self destroyDisplayLink];
+   }
+ }
+ 
+@@ -1961,6 +1950,7 @@ - (void)willResignActive:(NSNotification *)notification {
+   // Going from active to inactive states. This could be because a system dialog
+   // has been displayed, control center, or the app is headed into the background
+ 
++  _applicationSuspendedRendering = YES;
+   if (self.supportsBackgroundRendering) {
+     return;
+   }
+@@ -1982,6 +1972,7 @@ - (void)didEnterBackground:(NSNotification *)notification {
+   MLNLogDebug(@"[%p] dormant=%d", self, self.dormant);
+ 
+   // See comment in `supportsBackgroundRendering` above.
++  _applicationSuspendedRendering = YES;
+   if (self.supportsBackgroundRendering) {
+     return;
+   }
+@@ -2015,31 +2006,18 @@ - (void)willEnterForeground:(NSNotification *)notification {
+ 
+   // We're transitioning from Background to Inactive states
+ 
++  _applicationSuspendedRendering = NO;
+   if (self.supportsBackgroundRendering) {
+     return;
+   }
+ 
+-  // Reverse the process of going into the background
+-  _mbglView->createView();
+-
+-  // A display link needs the window's screen, so create it if we can
+-  UIScreen *screen = [self windowScreen];
+-
+-  if (screen) {
+-    [self createDisplayLink];
+-
+-    // If we can render during the inactive state, start the display link now
+-    if (self.isVisible) {
+-      [self startDisplayLink];
+-    }
+-  }
+-  self.dormant = NO;
+-
++  [self resumeRenderingIfNecessary];
+   [self validateLocationServices];
+ }
+ 
+ - (void)didBecomeActive:(NSNotification *)notification {
+   MLNLogDebug(@"[%p] DL.paused=<%p>.paused=%d", self, self.displayLink, self.displayLink.paused);
++  _applicationSuspendedRendering = NO;
+ 
+   // Most times, we should already have a display link created at this point,
+   // which may or may not be running. However, at the start of the application,
+@@ -2077,7 +2055,7 @@ - (void)resumeRenderingIfNecessary {
+   // it's possible to have a situation where the display link hasn't been created.
+ 
+   // Reverse the process of going into the background
+-  if ([UIApplication sharedApplication].applicationState != UIApplicationStateBackground) {
++  if (!_applicationSuspendedRendering || self.supportsBackgroundRendering) {
+     if (self.dormant) {
+       _mbglView->createView();
+       self.dormant = NO;
+@@ -2089,11 +2067,6 @@ - (void)resumeRenderingIfNecessary {
+         [self createDisplayLink];
+       }
+     }
+-  }
+-
+-  // Start the display link if we need to
+-  if ([UIApplication sharedApplication].applicationState == UIApplicationStateActive ||
+-      [UIApplication sharedApplication].applicationState == UIApplicationStateInactive) {
+     BOOL mapViewVisible = self.isVisible;
+     if (self.displayLink) {
+       if (mapViewVisible && self.displayLink.isPaused) {
+@@ -2106,17 +2079,19 @@ - (void)resumeRenderingIfNecessary {
+   }
+ }
+ 
+-- (BOOL)isDisplayLinkActive {
+-  MLNLogDebug(@"[%p]", self);
+-  return (self.displayLink && !self.displayLink.isPaused);
++- (BOOL)canRenderWithDisplayLink {
++  return _displayLink && !self.dormant && self.window && !self.hidden &&
++         (!_applicationSuspendedRendering || self.supportsBackgroundRendering);
+ }
+ 
+ - (void)setHidden:(BOOL)hidden {
+   super.hidden = hidden;
+-  _displayLink.paused = ![self isVisible];
+ 
+   if (hidden) {
++    _displayLink.paused = YES;
+     [self processPendingBlocks];
++  } else {
++    [self setNeedsRerender];
+   }
+ }
+ 
+@@ -3009,7 +2984,7 @@ - (void)observeValueForKeyPath:(NSString *)keyPath
+   } else if (context == windowScreenContext) {
+     if ([keyPath isEqualToString:@"screen"] || [keyPath isEqualToString:@"windowScene"]) {
+       [self destroyDisplayLink];
+-      [self didBecomeActive:nil];
++      [self resumeRenderingIfNecessary];
+     }
+   }
+ }
