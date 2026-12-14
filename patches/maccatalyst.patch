@@ -1,0 +1,59 @@
+diff --git a/platform/darwin/src/MLNCustomStyleLayer.h b/platform/darwin/src/MLNCustomStyleLayer.h
+index ac6073f..a2dc589 100644
+--- a/platform/darwin/src/MLNCustomStyleLayer.h
++++ b/platform/darwin/src/MLNCustomStyleLayer.h
+@@ -15,6 +15,10 @@ NS_ASSUME_NONNULL_BEGIN
+
+ @class MLNMapView;
+ @class MLNStyle;
++#if TARGET_OS_MACCATALYST
++// OpenGL ES does not exist on Mac Catalyst; the deprecated `context` property stays declared.
++@class EAGLContext;
++#endif
+
+ /// A structure containing context needed to draw a frame in an ``MLNCustomStyleLayer``.
+ typedef struct MLNStyleLayerDrawingContext {
+diff --git a/platform/ios/BUILD.bazel b/platform/ios/BUILD.bazel
+index dae1e8c..1abaf47 100644
+--- a/platform/ios/BUILD.bazel
++++ b/platform/ios/BUILD.bazel
+@@ -198,6 +198,11 @@ apple_bundle_version(
+             "MapLibre.dynamic.device",
+             {"device": ["arm64"]},
+         ),
++        # The x86_64 slice on its own, for the x86_64 Mac Catalyst build.
++        (
++            "MapLibre.dynamic.x86_64",
++            {"simulator": ["x86_64"]},
++        ),
+     ]
+ ]
+
+diff --git a/platform/ios/src/MLNMapView+Impl.h b/platform/ios/src/MLNMapView+Impl.h
+index 88eca0a..49ce4b2 100644
+--- a/platform/ios/src/MLNMapView+Impl.h
++++ b/platform/ios/src/MLNMapView+Impl.h
+@@ -9,6 +9,9 @@
+ #import <UIKit/UIView.h>
+
+ @class MLNMapView;
++#if TARGET_OS_MACCATALYST
++@class EAGLContext;
++#endif
+
+ class MLNMapViewImpl : public mln::MapObserver {
+ public:
+diff --git a/platform/ios/src/MLNMapView_Private.h b/platform/ios/src/MLNMapView_Private.h
+index 477cd56..1a4df49 100644
+--- a/platform/ios/src/MLNMapView_Private.h
++++ b/platform/ios/src/MLNMapView_Private.h
+@@ -15,6 +15,9 @@ struct RenderingStats;
+
+ class MLNMapViewImpl;
+ @class MLNSource;
++#if TARGET_OS_MACCATALYST
++@class EAGLContext;
++#endif
+
+ /// Standard animation duration for UI elements.
+ FOUNDATION_EXTERN const NSTimeInterval MLNAnimationDuration;

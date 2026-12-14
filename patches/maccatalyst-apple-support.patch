@@ -1,0 +1,158 @@
+diff --git a/toolchain/BUILD b/toolchain/BUILD
+index 4b7e375..33bdec0 100644
+--- a/toolchain/BUILD
++++ b/toolchain/BUILD
+@@ -1,5 +1,6 @@
+ load("@bazel_features//:features.bzl", "bazel_features")
+ load("@bazel_skylib//lib:selects.bzl", "selects")
++load("@bazel_skylib//rules:common_settings.bzl", "bool_flag")
+ load("@rules_cc//cc/toolchains:args.bzl", "cc_args")
+ load("@rules_cc//cc/toolchains:args_list.bzl", "cc_args_list")
+ load("@rules_cc//cc/toolchains:artifacts.bzl", "cc_artifact_name_pattern")
+@@ -15,6 +16,42 @@ load(":features.bzl", "enableable_feature", "negatable_feature")
+
+ package(default_visibility = ["//visibility:public"])
+
++# --@apple_support//toolchain:maccatalyst builds the iOS configurations for Mac Catalyst:
++# the <arch>-apple-ios<min>-macabi target (see dynamic_toolchain_info) against the macOS SDK,
++# with its iOSSupport overlay searched first as Xcode does.
++bool_flag(
++    name = "maccatalyst",
++    build_setting_default = False,
++)
++
++config_setting(
++    name = "maccatalyst_on",
++    flag_values = {":maccatalyst": "true"},
++)
++
++config_setting(
++    name = "maccatalyst_off",
++    flag_values = {":maccatalyst": "false"},
++)
++
++selects.config_setting_group(
++    name = "maccatalyst_ios",
++    match_all = [
++        "@platforms//os:ios",
++        ":maccatalyst_on",
++    ],
++)
++
++selects.config_setting_group(
++    name = "simulator_not_maccatalyst",
++    match_all = [
++        "//constraints:simulator",
++        ":maccatalyst_off",
++    ],
++)
++
++_MACCATALYST_SDK = "__BAZEL_XCODE_DEVELOPER_DIR__/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk"
++
+ # Consumers can append an extra cc_args (for example with
+ # allowlist_absolute_include_directories for hermetic Xcodes vendored into
+ # external repositories) without modifying this toolchain:
+@@ -140,7 +177,11 @@ cc_feature(
+
+ cc_feature(
+     name = "sysroot_feature",
+-    args = [":sysroot_args"],
++    args = [
++        ":sysroot_args",
++        ":maccatalyst_compile_args",
++        ":maccatalyst_link_args",
++    ],
+     feature_name = "sysroot",
+ )
+
+@@ -151,15 +192,44 @@ cc_args(
+         # TODO: Should all link actions be here?
+         "@rules_cc//cc/toolchains/actions:objc_executable",
+     ],
+-    args = [
+-        "-isysroot",
+-        "__BAZEL_XCODE_SDKROOT__",
+-        "-F__BAZEL_XCODE_SDKROOT__/System/Library/Frameworks",
+-        "-F{PLATFORM_FRAMEWORKS}",  # NOTE: This is lazy so cquery doesn't show the right value
+-    ],
++    args = select({
++        ":maccatalyst_ios": [
++            "-isysroot",
++            _MACCATALYST_SDK,
++            "-iframework",
++            _MACCATALYST_SDK + "/System/iOSSupport/System/Library/Frameworks",
++        ],
++        "//conditions:default": [
++            "-isysroot",
++            "__BAZEL_XCODE_SDKROOT__",
++            "-F__BAZEL_XCODE_SDKROOT__/System/Library/Frameworks",
++            "-F{PLATFORM_FRAMEWORKS}",  # NOTE: This is lazy so cquery doesn't show the right value
++        ],
++    }),
+     toolchains = [":dynamic_toolchain_info"],
+ )
+
++cc_args(
++    name = "maccatalyst_compile_args",
++    actions = ["@rules_cc//cc/toolchains/actions:compile_actions"],
++    args = select({
++        ":maccatalyst_ios": [
++            "-isystem",
++            _MACCATALYST_SDK + "/System/iOSSupport/usr/include",
++        ],
++        "//conditions:default": [],
++    }),
++)
++
++cc_args(
++    name = "maccatalyst_link_args",
++    actions = ["@rules_cc//cc/toolchains/actions:objc_executable"],
++    args = select({
++        ":maccatalyst_ios": ["-L" + _MACCATALYST_SDK + "/System/iOSSupport/usr/lib"],
++        "//conditions:default": [],
++    }),
++)
++
+ # TODO: This is overriding a magic name from the default feature set but isn't reading the upstream variable
+ negatable_feature(
+     name = "unfiltered_compile_flags",
+@@ -342,7 +412,7 @@ negatable_feature(
+         "@rules_cc//cc/toolchains/actions:objcpp_compile",
+     ],
+     args = select({
+-        "//constraints:simulator": [
++        ":simulator_not_maccatalyst": [
+             "-fexceptions",
+             "-fasm-blocks",
+             "-fobjc-abi-version=2",
+diff --git a/toolchain/dynamic_toolchain_info.bzl b/toolchain/dynamic_toolchain_info.bzl
+index ad5f799..eeb4a51 100644
+--- a/toolchain/dynamic_toolchain_info.bzl
++++ b/toolchain/dynamic_toolchain_info.bzl
+@@ -6,6 +6,7 @@ rules.
+ """
+
+ load("@rules_cc//cc/toolchains:providers.bzl", "ExecutionRequirementsInfo")
++load("@bazel_skylib//rules:common_settings.bzl", "BuildSettingInfo")
+ load("//lib:apple_support.bzl", "apple_support")
+
+ def _sdk_version_for_platform(xcode_config, platform_type):
+@@ -79,7 +80,9 @@ def _dynamic_toolchain_info_impl(ctx):
+         fail("Unknown OS in target platform")
+
+     is_simulator = ctx.target_platform_has_constraint(ctx.attr._simulator[platform_common.ConstraintValueInfo])
+-    if is_simulator:
++    if platform_type == apple_common.platform_type.ios and ctx.attr._maccatalyst[BuildSettingInfo].value:
++        triple_suffix = "-macabi"
++    elif is_simulator:
+         triple_suffix = "-simulator"
+     else:
+         triple_suffix = ""
+@@ -130,6 +133,7 @@ dynamic_toolchain_info = rule(
+         "_arm64_32": attr.label(default = "@platforms//cpu:arm64_32"),
+         "_armv7k": attr.label(default = "@platforms//cpu:armv7k"),
+         "_simulator": attr.label(default = "@apple_support//constraints:simulator"),
++        "_maccatalyst": attr.label(default = "@apple_support//toolchain:maccatalyst"),
+         "_xcode_config": attr.label(default = configuration_field(
+             fragment = "apple",
+             name = "xcode_config_label",
