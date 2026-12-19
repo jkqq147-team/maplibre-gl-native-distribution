@@ -1,0 +1,526 @@
+diff --git a/src/mln/renderer/image_manager.hpp b/src/mln/renderer/image_manager.hpp
+index d31787d..a9d7e09 100644
+--- a/src/mln/renderer/image_manager.hpp
++++ b/src/mln/renderer/image_manager.hpp
+@@ -36,6 +36,10 @@ public:
+
+     void setLoaded(bool);
+     bool isLoaded() const;
++    bool hasPendingRequests() const {
++        std::scoped_lock lock(rwLock);
++        return !requestors.empty() || !missingImageRequestors.empty();
++    }
+
+     void dumpDebugLogs() const;
+
+diff --git a/src/mln/renderer/render_orchestrator.cpp b/src/mln/renderer/render_orchestrator.cpp
+index 7f6fe14..e0f26ba 100644
+--- a/src/mln/renderer/render_orchestrator.cpp
++++ b/src/mln/renderer/render_orchestrator.cpp
+@@ -29,6 +29,13 @@
+ #include <mln/util/string.hpp>
+ #include <mln/util/logging.hpp>
+
++#if MLN_RENDER_BACKEND_METAL
++#include <mln/gfx/renderer_backend.hpp>
++#include <mln/mtl/renderable_resource.hpp>
++#include <mln/style/layers/custom_layer_impl.hpp>
++#include <Metal/Metal.hpp>
++#endif
++
+ #include <algorithm>
+ #include <iterator>
+
+@@ -132,6 +139,64 @@ public:
+
+ } // namespace
+
++#if MLN_RENDER_BACKEND_METAL
++// The orchestrator already owns the uploaded layer groups. Retain only values
++// needed to submit them, never RenderItems, RenderTiles, buckets or encoders.
++struct RenderOrchestrator::PreparedScene {
++    struct Target {
++        Size size;
++        MTL::PixelFormat color, depth, stencil;
++        NS::UInteger samples;
++        bool operator==(const Target&) const = default;
++    };
++
++    static std::optional<Target> targetOf(gfx::Renderable& surface) {
++        const auto& pass = surface.getResource<mln::mtl::RenderableResource>().getRenderPassDescriptor();
++        if (!pass) return std::nullopt;
++        const auto* color = pass->colorAttachments()->object(0)->texture();
++        const auto* depth = pass->depthAttachment()->texture();
++        const auto* stencil = pass->stencilAttachment()->texture();
++        const auto size = surface.getSize();
++        if (!color || !depth || !stencil || size.isEmpty() || color->width() != size.width ||
++            color->height() != size.height) {
++            return std::nullopt;
++        }
++        return Target{size, color->pixelFormat(), depth->pixelFormat(), stencil->pixelFormat(), color->sampleCount()};
++    }
++
++    std::weak_ptr<const UpdateParameters> input;
++    Target target;
++    RenderTreeParameters parameters;
++    std::vector<uint32_t> customLayers;
++};
++
++void RenderOrchestrator::rememberScene(const RenderTree& tree,
++                                       const std::shared_ptr<UpdateParameters>& input,
++                                       gfx::RendererBackend& backend) {
++    const auto& params = tree.getParameters();
++    if (params.reusesLayerGroups || params.mapMode != MapMode::Continuous || !params.loaded || params.needsRepaint ||
++        params.debugOptions != MapDebugOptions::NoDebug || input->captureRenderedFeatures ||
++        input->transitionOptions.enablePlacementTransitions || input->transformState.isChanging() ||
++        backend.contextIsShared() || contextLost || sceneInvalidated || !pendingChanges.empty() ||
++        !renderTargets.empty() || !placementController.getPlacement()->hasSettled()) {
++        return;
++    }
++
++    std::vector<uint32_t> customLayers;
++    for (const auto& item : tree.getLayerRenderItemMap()) {
++        const auto& layer = item.layer.get();
++        if (layer.hasCrossfade()) return;
++        if (layer.baseImpl->getTypeInfo() == CustomLayer::Impl::staticTypeInfo()) {
++            customLayers.push_back(item.index);
++        }
++    }
++    if (customLayers.empty()) return;
++    if (const auto target = PreparedScene::targetOf(backend.getDefaultRenderable())) {
++        preparedScene = std::make_unique<PreparedScene>(input, *target, params, std::move(customLayers));
++    }
++}
++#endif
++
+ RenderOrchestrator::RenderOrchestrator(bool backgroundLayerAsColor_,
+                                        TaggedScheduler& threadPool_,
+                                        const std::optional<std::string>& localFontFamily_)
+@@ -175,7 +240,9 @@ void RenderOrchestrator::setObserver(RendererObserver* observer_) {
+ }
+
+ std::unique_ptr<RenderTree> RenderOrchestrator::createRenderTree(
+-    const std::shared_ptr<UpdateParameters>& updateParameters, gfx::DynamicTextureAtlasPtr dynamicTextureAtlas) {
++    const std::shared_ptr<UpdateParameters>& updateParameters,
++    gfx::DynamicTextureAtlasPtr dynamicTextureAtlas,
++    [[maybe_unused]] gfx::RendererBackend& backend) {
+     MLN_TRACE_FUNC();
+
+     const auto startTime = util::MonotonicTimer::now().count();
+@@ -192,6 +259,39 @@ std::unique_ptr<RenderTree> RenderOrchestrator::createRenderTree(
+         }
+     }
+
++#if MLN_RENDER_BACKEND_METAL
++    // Only the same live Map::Impl::onUpdate snapshot can reuse this scene.
++    // A source may have begun work without delivering a replacement tile yet.
++    if (preparedScene && preparedScene->input.lock() == updateParameters && !sceneInvalidated && !contextLost &&
++        pendingChanges.empty() && isLoaded() && !imageManager->hasPendingRequests()) {
++        auto& surface = backend.getDefaultRenderable();
++        surface.getResource<mln::mtl::RenderableResource>().bind();
++        const auto target = PreparedScene::targetOf(surface);
++        if (!sceneInvalidated && target == preparedScene->target) {
++            // Metal map layers draw from the orchestrator's groups, not the
++            // legacy GL item pass. Only custom hosts have a per-frame update.
++            auto params = std::make_unique<RenderTreeParameters>(preparedScene->parameters);
++            params->placementChanged = false;
++            params->reusesLayerGroups = true;
++            std::set<LayerRenderItem> hosts;
++            for (const auto index : preparedScene->customLayers) {
++                hosts.emplace_hint(hosts.end(), orderedLayers[index].get(), nullptr, index);
++            }
++            return std::make_unique<RenderTreeImpl>(std::move(params),
++                                                    std::move(hosts),
++                                                    std::vector<std::unique_ptr<RenderItem>>{},
++                                                    *lineAtlas,
++                                                    *patternAtlas,
++                                                    RenderLayerReferences{},
++                                                    placementController.getPlacement(),
++                                                    false,
++                                                    startTime);
++        }
++    }
++    preparedScene.reset();
++    sceneInvalidated = false;
++#endif
++
+     const bool zoomChanged = zoomHistory.update(static_cast<float>(updateParameters->transformState.getZoom()),
+                                                 updateParameters->timePoint);
+
+@@ -787,6 +887,7 @@ void RenderOrchestrator::setFeatureState(const std::string& sourceID,
+                                          const std::string& featureID,
+                                          const FeatureState& state) {
+     MLN_TRACE_FUNC();
++    invalidateScene();
+
+     if (RenderSource* renderSource = getRenderSource(sourceID)) {
+         renderSource->setFeatureState(sourceLayerID, featureID, state);
+@@ -809,6 +910,7 @@ void RenderOrchestrator::removeFeatureState(const std::string& sourceID,
+                                             const std::optional<std::string>& featureID,
+                                             const std::optional<std::string>& stateKey) {
+     MLN_TRACE_FUNC();
++    invalidateScene();
+
+     if (RenderSource* renderSource = getRenderSource(sourceID)) {
+         renderSource->removeFeatureState(sourceLayerID, featureID, stateKey);
+@@ -816,6 +918,7 @@ void RenderOrchestrator::removeFeatureState(const std::string& sourceID,
+ }
+
+ void RenderOrchestrator::setTileCacheEnabled(bool enable) {
++    invalidateScene();
+     tileCacheEnabled = enable;
+
+     for (const auto& entry : renderSources) {
+@@ -829,6 +932,7 @@ bool RenderOrchestrator::getTileCacheEnabled() const {
+
+ void RenderOrchestrator::reduceMemoryUse() {
+     MLN_TRACE_FUNC();
++    invalidateScene();
+
+     filteredLayersForSource.shrink_to_fit();
+     for (const auto& entry : renderSources) {
+@@ -849,6 +953,7 @@ void RenderOrchestrator::dumpDebugLogs() {
+ }
+
+ void RenderOrchestrator::collectPlacedSymbolData(bool enable) {
++    invalidateScene();
+     placedSymbolDataCollected = enable;
+ }
+
+@@ -914,6 +1019,7 @@ bool RenderOrchestrator::isLoaded() const {
+
+ void RenderOrchestrator::clearData() {
+     MLN_TRACE_FUNC();
++    invalidateScene();
+
+     if (!sourceImpls->empty()) sourceImpls = makeMutable<std::vector<Immutable<style::Source::Impl>>>();
+     if (!layerImpls->empty()) layerImpls = makeMutable<std::vector<Immutable<style::Layer::Impl>>>();
+@@ -926,6 +1032,8 @@ void RenderOrchestrator::clearData() {
+     addChanges(changes);
+
+     debugLayerGroups.clear();
++    orderedLayers.clear();
++    layersNeedPlacement.clear();
+
+     renderSources.clear();
+     renderLayers.clear();
+@@ -1045,6 +1153,7 @@ void RenderOrchestrator::updateLayers(gfx::ShaderRegistry& shaders,
+         try {
+             renderLayer.update(shaders, context, state, updateParameters, paintParameters, renderTree, changes);
+         } catch (...) {
++            invalidateScene();
+             observer->onRenderError(std::current_exception());
+         }
+
+@@ -1103,6 +1212,7 @@ void RenderOrchestrator::updateDebugLayerGroups(const RenderTree& renderTree, Pa
+ }
+
+ void RenderOrchestrator::onGlyphsLoaded(const FontStack& fontStack, const GlyphRange& range) {
++    invalidateScene();
+     observer->onGlyphsLoaded(fontStack, range);
+ }
+
+@@ -1110,6 +1220,7 @@ void RenderOrchestrator::onGlyphsError(const FontStack& fontStack,
+                                        const GlyphRange& glyphRange,
+                                        std::exception_ptr error) {
+     MLN_TRACE_FUNC();
++    invalidateScene();
+
+     std::stringstream ss;
+     ss << "Failed to load glyph range ";
+@@ -1130,6 +1241,7 @@ void RenderOrchestrator::onGlyphsRequested(const FontStack& fontStack, const Gly
+
+ void RenderOrchestrator::onTileError(RenderSource& source, const OverscaledTileID& tileID, std::exception_ptr error) {
+     MLN_TRACE_FUNC();
++    invalidateScene();
+
+     Log::Error(Event::Style,
+                "Failed to load tile " + util::toString(tileID) + " for source " + source.baseImpl->id + ": " +
+@@ -1139,6 +1251,7 @@ void RenderOrchestrator::onTileError(RenderSource& source, const OverscaledTileI
+
+ void RenderOrchestrator::onTileChanged(RenderSource&, const OverscaledTileID&) {
+     MLN_TRACE_FUNC();
++    invalidateScene();
+
+     observer->onInvalidate();
+ }
+@@ -1147,15 +1260,18 @@ void RenderOrchestrator::onTileAction(RenderSource&,
+                                       TileOperation op,
+                                       const OverscaledTileID& id,
+                                       const std::string& sourceID) {
++    invalidateScene();
+     observer->onTileAction(op, id, sourceID);
+ }
+
+ void RenderOrchestrator::onSymbolError(RenderSource&, const std::string& message) {
++    invalidateScene();
+     observer->onSymbolError(message);
+ }
+
+ void RenderOrchestrator::onStyleImageMissing(const std::string& id, const std::function<void()>& done) {
+     MLN_TRACE_FUNC();
++    invalidateScene();
+
+     observer->onStyleImageMissing(id, done);
+ }
+diff --git a/src/mln/renderer/render_orchestrator.hpp b/src/mln/renderer/render_orchestrator.hpp
+index c7cebfb..254f15a 100644
+--- a/src/mln/renderer/render_orchestrator.hpp
++++ b/src/mln/renderer/render_orchestrator.hpp
+@@ -16,6 +16,7 @@
+ #include <mln/text/placement.hpp>
+ #include <mln/renderer/render_tree.hpp>
+
++#include <atomic>
+ #include <map>
+ #include <memory>
+ #include <string>
+@@ -63,10 +64,20 @@ public:
+ #endif
+
+     void markContextLost() { contextLost = true; };
++    void invalidateScene() {
++#if MLN_RENDER_BACKEND_METAL
++        sceneInvalidated = true;
++#endif
++    }
+     // TODO: Introduce RenderOrchestratorObserver.
+     void setObserver(RendererObserver*);
+
+-    std::unique_ptr<RenderTree> createRenderTree(const std::shared_ptr<UpdateParameters>&, gfx::DynamicTextureAtlasPtr);
++    std::unique_ptr<RenderTree> createRenderTree(const std::shared_ptr<UpdateParameters>&,
++                                                  gfx::DynamicTextureAtlasPtr,
++                                                  gfx::RendererBackend&);
++#if MLN_RENDER_BACKEND_METAL
++    void rememberScene(const RenderTree&, const std::shared_ptr<UpdateParameters>&, gfx::RendererBackend&);
++#endif
+
+     std::vector<Feature> queryRenderedFeatures(const ScreenLineString&, const RenderedQueryOptions&) const;
+     std::vector<Feature> querySourceFeatures(const std::string& sourceID, const SourceQueryOptions&) const;
+@@ -115,6 +126,7 @@ public:
+                 try {
+                     f(*pair.second);
+                 } catch (...) {
++                    invalidateScene();
+                     observer->onRenderError(std::current_exception());
+                 }
+             }
+@@ -128,6 +140,7 @@ public:
+                 try {
+                     f(*rit->second);
+                 } catch (...) {
++                    invalidateScene();
+                     observer->onRenderError(std::current_exception());
+                 }
+             }
+@@ -205,6 +218,14 @@ private:
+     /// Move changes into the pending set, clearing the provided collection
+     void addChanges(UniqueChangeRequestVec&);
+
++#if MLN_RENDER_BACKEND_METAL
++    // Callbacks can invalidate a frame in progress. Only the render thread
++    // touches the snapshot; never publish over an invalidation during prepare.
++    std::atomic_bool sceneInvalidated{true};
++    struct PreparedScene;
++    std::unique_ptr<PreparedScene> preparedScene;
++#endif
++
+     RendererObserver* observer;
+
+     ZoomHistory zoomHistory;
+diff --git a/src/mln/renderer/render_tree.hpp b/src/mln/renderer/render_tree.hpp
+index db6a74d..86d8416 100644
+--- a/src/mln/renderer/render_tree.hpp
++++ b/src/mln/renderer/render_tree.hpp
+@@ -83,6 +83,7 @@ public:
+     bool needsRepaint = false;
+     bool loaded = false;
+     bool placementChanged = false;
++    bool reusesLayerGroups = false;
+ };
+
+ class RenderTree {
+diff --git a/src/mln/renderer/renderer.cpp b/src/mln/renderer/renderer.cpp
+index c1cfa11..8c2efba 100644
+--- a/src/mln/renderer/renderer.cpp
++++ b/src/mln/renderer/renderer.cpp
+@@ -13,6 +13,8 @@
+ #include <mln/util/instrumentation.hpp>
+
+ #include <algorithm>
++#include <exception>
++#include <utility>
+
+ namespace mln {
+
+@@ -37,6 +39,23 @@ void Renderer::render(const std::shared_ptr<UpdateParameters>& updateParameters)
+     MLN_TRACE_FUNC();
+     assert(updateParameters);
+
++#if MLN_RENDER_BACKEND_METAL
++    // A callback may request a frame while this frame owns the command buffer
++    // and the orchestrator's layer references. Let the frontend schedule it.
++    if (impl->rendering) {
++        impl->observer->onInvalidate();
++        return;
++    }
++    struct FrameScope {
++        Impl& renderer;
++        ~FrameScope() {
++            renderer.rendering = false;
++            if (std::uncaught_exceptions()) renderer.orchestrator.invalidateScene();
++        }
++    } scope{*impl};
++    impl->rendering = updateParameters->mode == MapMode::Continuous;
++#endif
++
+     // Route the errors detected on the render thread to the renderer observer for the duration of the frame (see
+     // `SymbolErrorObserver`).
+     const ErrorScope errorScope{impl->observer};
+@@ -47,10 +66,14 @@ void Renderer::render(const std::shared_ptr<UpdateParameters>& updateParameters)
+         auto& context = impl->backend.getContext();
+         impl->dynamicTextureAtlas = std::make_unique<gfx::DynamicTextureAtlas>(context);
+     }
+-    if (auto renderTree = impl->orchestrator.createRenderTree(updateParameters, impl->dynamicTextureAtlas)) {
++    if (auto renderTree = impl->orchestrator.createRenderTree(
++            updateParameters, impl->dynamicTextureAtlas, impl->backend)) {
+         renderTree->prepare();
+         impl->render(*renderTree, updateParameters);
+     }
++#if MLN_RENDER_BACKEND_METAL
++    if (std::exchange(impl->clearAfterRender, false)) impl->orchestrator.clearData();
++#endif
+ }
+
+ std::vector<Feature> Renderer::queryRenderedFeatures(const ScreenLineString& geometry,
+@@ -172,6 +195,12 @@ void Renderer::reduceMemoryUse() {
+ }
+
+ void Renderer::clearData() {
++#if MLN_RENDER_BACKEND_METAL
++    if (impl->rendering) {
++        impl->clearAfterRender = true;
++        return;
++    }
++#endif
+     impl->orchestrator.clearData();
+ }
+
+diff --git a/src/mln/renderer/renderer_impl.cpp b/src/mln/renderer/renderer_impl.cpp
+index 9795cde..d44ff74 100644
+--- a/src/mln/renderer/renderer_impl.cpp
++++ b/src/mln/renderer/renderer_impl.cpp
+@@ -78,10 +78,12 @@ void Renderer::Impl::onPostCompileShader(shaders::BuiltIn shaderID,
+ void Renderer::Impl::onShaderCompileFailed(shaders::BuiltIn shaderID,
+                                            gfx::Backend::Type type,
+                                            const std::string& additionalDefines) {
++    orchestrator.invalidateScene();
+     observer->onShaderCompileFailed(shaderID, type, additionalDefines);
+ }
+
+ void Renderer::Impl::onRenderError(std::exception_ptr error) {
++    orchestrator.invalidateScene();
+     observer->onRenderError(error);
+ }
+
+@@ -266,8 +268,10 @@ void Renderer::Impl::render(const RenderTree& renderTree, const std::shared_ptr<
+
+     orchestrator.processChanges();
+
+-    // Upload layer groups
+-    {
++    // Metal redraws keep the existing group uniforms and uploaded buffers.
++    // The first upload pass above still binds a fresh command buffer for the
++    // custom layers' preRender, before encoding any of the normal draw passes.
++    if (!renderTreeParameters.reusesLayerGroups) {
+         const auto uploadPass = parameters.encoder->createUploadPass("layerGroup-upload",
+                                                                      parameters.backend.getDefaultRenderable());
+ #if !defined(NDEBUG)
+@@ -460,6 +464,10 @@ void Renderer::Impl::render(const RenderTree& renderTree, const std::shared_ptr<
+     // Ends the RenderPass
+     parameters.renderPass.reset();
+
++#if MLN_RENDER_BACKEND_METAL
++    orchestrator.rememberScene(renderTree, updateParameters, backend);
++#endif
++
+     const auto startRendering = util::MonotonicTimer::now().count();
+     // present submits render commands
+     parameters.encoder->present(parameters.backend.getDefaultRenderable());
+diff --git a/src/mln/renderer/renderer_impl.hpp b/src/mln/renderer/renderer_impl.hpp
+index a7f3501..a965c52 100644
+--- a/src/mln/renderer/renderer_impl.hpp
++++ b/src/mln/renderer/renderer_impl.hpp
+@@ -67,6 +67,8 @@ private:
+     uint64_t frameCount = 0;
+
+ #if MLN_RENDER_BACKEND_METAL
++    bool rendering = false;
++    bool clearAfterRender = false;
+     mtl::MTLCaptureScopePtr commandCaptureScope;
+ #endif // MLN_RENDER_BACKEND_METAL
+ };
+diff --git a/src/mln/text/placement.cpp b/src/mln/text/placement.cpp
+index f52bb84..1f51e5d 100644
+--- a/src/mln/text/placement.cpp
++++ b/src/mln/text/placement.cpp
+@@ -1312,6 +1312,16 @@ Duration Placement::getUpdatePeriod(const float zoom) const {
+     return std::chrono::duration_cast<Duration>(fadeDuration * (1.0 - zoomAdjustment(zoom)));
+ }
+
++bool Placement::hasSettled() const {
++    // Even without fades, placement reads the previous result (notably tilted
++    // priority, variable anchors and writing modes). Require a fixed point of
++    // that feedback, not just a matching camera or a completed tile load.
++    const auto* prev = getPrevPlacement();
++    return prev && updateParameters == prev->updateParameters && placements == prev->placements &&
++           opacities == prev->opacities && variableOffsets == prev->variableOffsets &&
++           placedOrientations == prev->placedOrientations;
++}
++
+ bool Placement::transitionsEnabled() const {
+     return transitionOptions.enablePlacementTransitions;
+ }
+diff --git a/src/mln/text/placement.hpp b/src/mln/text/placement.hpp
+index 48e295d..fd5557d 100644
+--- a/src/mln/text/placement.hpp
++++ b/src/mln/text/placement.hpp
+@@ -19,6 +19,7 @@ enum class PlacedSymbolOrientation : bool;
+
+ class OpacityState {
+ public:
++    bool operator==(const OpacityState&) const = default;
+     OpacityState(bool placed, bool skipFade);
+     OpacityState(const OpacityState& prevState, float increment, bool placed);
+     bool isHidden() const;
+@@ -28,6 +29,7 @@ public:
+
+ class JointOpacityState {
+ public:
++    bool operator==(const JointOpacityState&) const = default;
+     JointOpacityState(bool placedText, bool placedIcon, bool skipFade);
+     JointOpacityState(const JointOpacityState& prevOpacityState, float increment, bool placedText, bool placedIcon);
+     bool isHidden() const;
+@@ -37,6 +39,7 @@ public:
+
+ class VariableOffset {
+ public:
++    bool operator==(const VariableOffset&) const = default;
+     std::array<float, 2> offset;
+     float width;
+     float height;
+@@ -47,6 +50,7 @@ public:
+
+ class JointPlacement {
+ public:
++    bool operator==(const JointPlacement&) const = default;
+     JointPlacement(bool text_, bool icon_, bool skipFade_)
+         : text(text_),
+           icon(icon_),
+@@ -126,5 +130,6 @@ public:
+     virtual float symbolFadeChange(TimePoint now) const;
+     virtual bool hasTransitions(TimePoint now) const;
+     virtual bool transitionsEnabled() const;
++    bool hasSettled() const;
+     virtual void collectPlacedSymbolData(bool /*enable*/) {}
+     virtual const std::vector<PlacedSymbolData>& getPlacedSymbolsData() const;

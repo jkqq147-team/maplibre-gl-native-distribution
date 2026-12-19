@@ -3,6 +3,7 @@
 #
 # Source: upstream maplibre/maplibre-native $UPSTREAM_TAG
 #         + patches/mlnmapview-zero-wakeup.patch   (every slice)
+#         + patches/metal-prepared-scene.patch     (every slice)
 #         + patches/maccatalyst.patch              (Mac Catalyst slice only)
 # Toolchain: the apple_support module upstream's MODULE.bazel resolves
 #         + patches/maccatalyst-apple-support.patch (Mac Catalyst slice only)
@@ -40,9 +41,11 @@ OUTPUT_DIR=${1:-$WORK_DIR/out}
 MIN_FREE_GB=35
 JOBS=${JOBS:-4}
 ZIP_NAME=MapLibre.dynamic.xcframework.zip
-# Patch markers checked in every slice: selectors the zero-wakeup patch adds and removes.
+COMMON_PATCHES=(mlnmapview-zero-wakeup metal-prepared-scene)
+# Check both patches in every architecture. The C++ symbols are private to the framework.
 PATCH_SELECTORS_PRESENT=(canRenderWithDisplayLink applicationSuspendedRendering setApplicationSuspendedRendering:)
 PATCH_SELECTORS_ABSENT=(isDisplayLinkActive)
+PATCH_FUNCTIONS=('mln::RenderOrchestrator::rememberScene(' 'mln::Placement::hasSettled() const')
 
 log() { printf '==> %s\n' "$*" >&2; }
 die() {
@@ -134,9 +137,9 @@ if [[ ! -d $SRC/.git ]]; then
 fi
 [[ $(git -C "$SRC" rev-parse HEAD) == "$UPSTREAM_COMMIT" ]] ||
 	die "$SRC is not $UPSTREAM_TAG ($UPSTREAM_COMMIT)"
-# A previous run may have left one or both patches applied. Never reset an
+# A previous run may have left release patches applied. Never reset an
 # existing checkout or silently include unrelated changes in the release.
-for patch in maccatalyst mlnmapview-zero-wakeup; do
+for patch in maccatalyst "${COMMON_PATCHES[@]}"; do
 	if git -C "$SRC" apply -R --check "$REPO_ROOT/patches/$patch.patch" 2>/dev/null; then
 		git -C "$SRC" apply -R "$REPO_ROOT/patches/$patch.patch"
 	fi
@@ -147,7 +150,9 @@ changes=$(git -C "$SRC" status --porcelain)
 git -C "$SRC" config -f .gitmodules --get-regexp '^submodule\..*\.path$' |
 	awk '$2 != "platform/windows/vendor/vcpkg" && $2 != "docs/doxygen/doxygen-awesome-css" { print $2 }' |
 	xargs git -C "$SRC" submodule update --quiet --init --recursive --depth 1 --jobs "$JOBS" --
-git -C "$SRC" apply "$REPO_ROOT/patches/mlnmapview-zero-wakeup.patch"
+for patch in "${COMMON_PATCHES[@]}"; do
+	git -C "$SRC" apply "$REPO_ROOT/patches/$patch.patch"
+done
 
 VERSION=$(cat "$SRC/platform/ios/VERSION")
 MIN_IOS=$(sed -n 's/.*minimum_os_versions = {"ios": "\([0-9.]*\)"}.*/\1/p' "$SRC/platform/ios/BUILD.bazel" | sort -u)
@@ -331,6 +336,14 @@ for slice_dir in "$xcf"/*/; do
 			! grep -Fqx -- "$selector" <<<"$selectors" ||
 				die "$slice_dir ($arch) still has $selector"
 		done
+		# The matching dSYM retains text symbols stripped from the shipping binary.
+		nm -arch "$arch" -U "${dwarfs[0]}" | awk '$2 == "t" || $2 == "T" { print $3 }' |
+			xcrun c++filt >"$STAGE/functions"
+		for symbol in "${PATCH_FUNCTIONS[@]}"; do
+			grep -Fq -- "$symbol" "$STAGE/functions" ||
+				die "$slice_dir ($arch) lacks patch function $symbol"
+		done
+		log "$platform ($arch): verified selectors and prepared-scene functions"
 	done
 done
 

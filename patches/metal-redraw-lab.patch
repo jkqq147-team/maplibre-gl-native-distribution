@@ -1,0 +1,265 @@
+diff --git a/platform/ios/BUILD.bazel b/platform/ios/BUILD.bazel
+index dae1e8c..1bbc588 100644
+--- a/platform/ios/BUILD.bazel
++++ b/platform/ios/BUILD.bazel
+@@ -193,6 +193,7 @@ apple_bundle_version(
+                 "device": ["arm64"],
+             },
+         ),
++        ("MapLibre.dynamic.simarm64", {"simulator": ["arm64"]}),
+         # The device slice on its own, for the size test in ios-ci.
+         (
+             "MapLibre.dynamic.device",
+diff --git a/render-test/BUILD.bazel b/render-test/BUILD.bazel
+index ac5ae0d..faac30b 100644
+--- a/render-test/BUILD.bazel
++++ b/render-test/BUILD.bazel
+@@ -65,3 +65,15 @@ cc_test(
+         "//vendor:maplibre-native-base",
+     ],
+ )
++
++cc_test(
++    name = "redraw",
++    srcs = ["redraw.cc"],
++    copts = CPP_FLAGS + MAPLIBRE_FLAGS,
++    tags = ["manual"],
++    deps = [
++        "//platform/darwin:darwin-objcpp",
++        "//platform/default:mbgl-default",
++        "//platform/default:standalone-layer-manager",
++    ],
++)
+diff --git a/render-test/redraw.cc b/render-test/redraw.cc
+new file mode 100644
+index 0000000..06ccd34
+--- /dev/null
++++ b/render-test/redraw.cc
+@@ -0,0 +1,227 @@
++#include <mln/gfx/backend_scope.hpp>
++#include <mln/gfx/headless_frontend.hpp>
++#include <mln/layermanager/custom_layer_factory.hpp>
++#include <mln/layermanager/layer_manager.hpp>
++#include <mln/map/map.hpp>
++#include <mln/map/map_observer.hpp>
++#include <mln/map/map_options.hpp>
++#include <mln/renderer/renderer.hpp>
++#include <mln/storage/resource_options.hpp>
++#include <mln/style/image.hpp>
++#include <mln/style/layers/custom_layer.hpp>
++#include <mln/style/layers/mtl/custom_layer_render_parameters.hpp>
++#include <mln/style/sources/geojson_source.hpp>
++#include <mln/style/style.hpp>
++#include <mln/style/transition_options.hpp>
++#include <mln/util/run_loop.hpp>
++
++#include <algorithm>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <thread>
++
++using namespace mln;
++using namespace std::chrono_literals;
++
++static void check(bool ok, const char* message) {
++    if (!ok) {
++        std::fprintf(stderr, "FAIL: %s\n", message);
++        std::exit(1);
++    }
++}
++
++struct Observer final : MapObserver {
++    RenderFrameStatus last{};
++    std::string order;
++    std::function<void()> onDraw;
++    std::function<void()> provideImage;
++    void onStyleImageMissing(const std::string& name) override {
++        check(name == "mark", "image name");
++        provideImage();
++    }
++    void onWillStartRenderingFrame() override { order.clear(); }
++    void onDidFinishRenderingFrame(const RenderFrameStatus& frame) override { last = frame; }
++    void onRenderError(std::exception_ptr) override { check(false, "render error"); }
++};
++
++struct Overlay final : style::CustomLayerHost {
++    Observer& observer;
++    char id;
++    Overlay(Observer& observer_, char id_) : observer(observer_), id(id_) {}
++    void initialize(const style::CustomLayerInitParameters&) override {}
++    void contextLost() override {}
++    void deinitialize() override {}
++    void preRender(const gfx::Context&, const style::CustomLayerRenderParameters& params) override {
++        const auto& metal = static_cast<const style::mtl::CustomLayerRenderParameters&>(params);
++        check(metal.commandBuffer && metal.renderPassDesc && !metal.encoder, "fresh prepass");
++        observer.order += 'p';
++        observer.order += id;
++    }
++    void render(const style::CustomLayerRenderParameters& params) override {
++        const auto& metal = static_cast<const style::mtl::CustomLayerRenderParameters&>(params);
++        check(metal.encoder && metal.commandBuffer, "draw encoder");
++        observer.order += id;
++        if (observer.onDraw) std::exchange(observer.onDraw, {})();
++    }
++};
++
++int main() {
++    const auto pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
++    util::RunLoop loop;
++    LayerManager::get()->addLayerTypeCoreOnly(std::make_unique<CustomLayerFactory>());
++    Observer observer;
++    HeadlessFrontend view({512, 512}, 1, gfx::HeadlessBackend::SwapBehaviour::NoFlush,
++                          gfx::ContextMode::Unique, std::nullopt, false);
++    Map map(view, observer, MapOptions().withMapMode(MapMode::Continuous).withSize(view.getSize()),
++            ResourceOptions().withCachePath(":memory:"));
++    auto& style = map.getStyle();
++    auto& renderer = *view.getRenderer();
++    std::string points;
++    for (int y = -32; y <= 32; ++y) {
++        for (int x = -32; x <= 32; ++x) {
++            if (!points.empty()) points += ',';
++            points += '[' + std::to_string(x * 1.25) + ',' + std::to_string(y * 1.25) + ']';
++        }
++    }
++    style.loadJSON(R"({"version":8,"sources":{
++        "sea":{"type":"geojson","data":{"type":"Feature","id":1,"properties":{},"geometry":{
++            "type":"Polygon","coordinates":[[[-180,-85],[180,-85],[180,85],[-180,85],[-180,-85]]]}}},
++        "buoys":{"type":"geojson","data":{"type":"MultiPoint","coordinates":[)" + points + R"(]} }},
++        "layers":[{"id":"water","type":"fill","source":"sea","paint":{"fill-color":
++           ["case",["boolean",["feature-state","active"],false],"#ff0000","#0000ff"]}},
++        {"id":"lights","type":"symbol","source":"buoys","layout":{"icon-image":"mark"}}]})");
++    style.setTransitionOptions({0ms, 0ms, false});
++    const auto icon = [&](uint8_t green) {
++        PremultipliedImage image({4, 4});
++        image.fill(0);
++        for (size_t i = 0; i < image.bytes(); i += 4) {
++            image.data[i + 1] = green;
++            image.data[i + 3] = 255;
++        }
++        style.addImage(std::make_unique<style::Image>("mark", std::move(image), 1));
++    };
++    observer.provideImage = [&] { icon(255); };
++    style.addLayer(std::make_unique<style::CustomLayer>("a", std::make_unique<Overlay>(observer, 'a')), "lights");
++    style.addLayer(std::make_unique<style::CustomLayer>("b", std::make_unique<Overlay>(observer, 'b')));
++    map.jumpTo(CameraOptions().withZoom(2));
++    const auto frame = [&] {
++        const auto scope = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
++        view.renderFrame();
++        check(observer.order == "papbab", "preRender/draw count and order");
++    };
++    const auto settle = [&] {
++        const auto limit = Clock::now() + 15s;
++        do {
++            check(Clock::now() < limit, "did not finish loading");
++            loop.runOnce();
++            frame();
++            if (observer.last.mode == MapObserver::RenderMode::Full && !observer.last.needsRepaint) break;
++            std::this_thread::sleep_for(2ms);
++        } while (true);
++        for (int i = 0; i < 6; ++i) frame();
++    };
++    const auto pixels = [&] {
++        gfx::BackendScope scope{*view.getBackend()};
++        return view.readStillImage();
++    };
++    const auto count = [](const PremultipliedImage& image, size_t channel) {
++        size_t n = 0;
++        for (size_t i = channel; i < image.bytes(); i += 4) n += image.data[i] > 200;
++        return n;
++    };
++    const auto symbols = [&] {
++        return renderer.queryRenderedFeatures(ScreenBox{{0, 0}, {512, 512}},
++                                              RenderedQueryOptions({{"lights"}})).size();
++    };
++    settle();
++    const auto initial = pixels();
++    const auto features = symbols();
++    check(features && count(initial, 1) > 1000 && count(initial, 2) > 100000, "symbol and water pixels");
++    const auto first = *observer.last.renderingStats;
++    const int frames = 120;
++    int placements = 0;
++    std::vector<double> cpu;
++    const auto start = Clock::now();
++    for (int i = 0; i < frames; ++i) {
++        frame();
++        const auto& stats = *observer.last.renderingStats;
++        check(stats.numDrawCalls == first.numDrawCalls && stats.numFrames == first.numFrames + i + 1,
++              "map draws every frame");
++        cpu.push_back(1e6 * stats.encodingTime);
++        placements += observer.last.placementChanged;
++    }
++    const auto elapsed = std::chrono::duration<double>(Clock::now() - start).count();
++    std::sort(cpu.begin(), cpu.end());
++    const auto last = *observer.last.renderingStats;
++    std::printf("frames=%d placements=%d draws/frame=%d updates=%zu bytes=%zu encoding_us p50=%.1f p95=%.1f wall_us/frame=%.1f\n",
++                frames, placements, last.numDrawCalls, last.bufferUpdates - first.bufferUpdates,
++                last.bufferUpdateBytes - first.bufferUpdateBytes, cpu[60], cpu[114], elapsed * 1e6 / frames);
++    check(cpu.front() > 0 && cpu.back() < elapsed * 1e6, "per-frame clock");
++    check(symbols() == features && !std::memcmp(initial.data.get(), pixels().data.get(), initial.bytes()),
++          "unchanged symbols, queries and pixels");
++    observer.onDraw = [&] { renderer.setFeatureState("sea", {}, "1", {{"active", true}}); };
++    frame();
++    frame();
++    check(count(pixels(), 0) > 100000, "feature state set during draw");
++    settle();
++    renderer.removeFeatureState("sea", {}, "1", {});
++    frame();
++    check(count(pixels(), 2) > 100000, "feature state removed");
++    settle();
++    icon(0);
++    settle();
++    check(count(pixels(), 1) == 0, "same size image change");
++    renderer.reduceMemoryUse();
++    frame();
++    check(observer.last.placementChanged, "memory pressure");
++    settle();
++    view.setSize({512, 480});
++    frame();
++    check(observer.last.placementChanged && pixels().size.height == 480, "drawable size change");
++    settle();
++    map.jumpTo(CameraOptions().withZoom(3));
++    frame();
++    check(observer.last.placementChanged, "camera changed");
++    settle();
++    map.setGestureInProgress(true);
++    settle();
++    check(observer.last.placementChanged, "gestures still place symbols");
++    map.setGestureInProgress(false);
++    map.setDebug(MapDebugOptions::TileBorders);
++    settle();
++    check(observer.last.placementChanged, "debug updates");
++    map.setDebug(MapDebugOptions::NoDebug);
++    settle();
++    {
++        gfx::BackendScope scope{*view.getBackend()};
++        renderer.clearData();
++    }
++    settle();
++    check(symbols() > 0 && count(pixels(), 2) > 100000, "rebuilt after clear");
++    auto* buoys = static_cast<style::GeoJSONSource*>(style.getSource("buoys"));
++    buoys->setGeoJSON(Geometry<double>{mln::Point<double>{150, 0}});
++    // The old tiles may still report Full before GeoJSONData::getTile replies.
++    const auto deadline = Clock::now() + 15s;
++    do {
++        loop.runOnce();
++        frame();
++    } while (symbols() && Clock::now() < deadline);
++    check(!symbols(), "replaced source and collision index");
++    check(placements == 0, "settled redraw must not redo placement");
++    settle();
++    check(!observer.last.placementChanged, "settled after source replacement");
++    map.triggerRepaint();
++    frame();
++    check(observer.last.placementChanged, "new snapshot even with identical camera");
++    settle();
++    observer.onDraw = [&] { view.renderFrame(); };
++    frame();
++    frame();
++    check(observer.last.placementChanged, "reentrant request schedules a fresh input");
++    settle();
++    observer.onDraw = [&] { renderer.clearData(); };
++    frame();
++    settle();
++    check(count(pixels(), 2) > 100000, "clear during custom draw");
++}
